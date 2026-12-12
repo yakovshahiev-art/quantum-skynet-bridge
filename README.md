@@ -37,7 +37,7 @@
 All checks run **locally, on your computer**, independently of the server:
 
 1. **Folder isolation**: paths are resolved with `os.path.realpath`. Anything outside the workspace (`..`, other drives, system folders such as `C:\Windows`, `C:\Program Files`, `C:\Users`, the registry, devices, camera, microphone) is rejected with `403 Forbidden`.
-2. **Command allowlist**: only `python`, `pip`, `node`, `npm`, `git`, `dir`, `ls`, `mkdir`, `type`, `cat`, `echo`, `scp`, `ssh`, `curl`, `pytest`. Dangerous commands (`format`, `diskpart`, `reg`, `regedit`, `netsh`, `shutdown`, `del /s`, `rm -rf /`, `powershell -enc`) are always refused. Pipes (`|`), `;`, redirections (`>` `<`) and substitutions (`$( )`, backticks) are blocked; chaining is allowed only with `&&`, and each step is checked.
+2. **Command allowlist**: only `python`, `pip`, `node`, `npm`, `git`, `dir`, `ls`, `mkdir`, `type`, `cat`, `echo`, `scp`, `ssh`, `curl`, `pytest`, C/C++ build tools (`gcc`, `g++`, `clang`, `clang++`, `cmake`, `make`), programs built inside the workspace (`./app`), `bash`/`sh` only to run a `.sh` script, and `powershell`/`pwsh` only as `-File script.ps1` (no `-Command`, `-c` or `-EncodedCommand`). Dangerous commands (`format`, `diskpart`, `reg`, `regedit`, `netsh`, `shutdown`, `del /s`, `rm -rf /`, `powershell -enc`) are always refused. Pipes (`|`), `;`, redirections (`>` `<`) and substitutions (`$( )`, backticks) are blocked; chaining is allowed only with `&&`, and each step is checked.
 3. **Emergency stop**: `Ctrl+C` or closing the window immediately revokes the bridge key on the portal (same as the **"🛑 Stop bridge"** button in the chat).
 
 Secrets that appear in file contents or command output (API keys, tokens) are masked before being sent back to the chat.
