@@ -42,6 +42,18 @@ All checks run **locally, on your computer**, independently of the server:
 
 Secrets that appear in file contents or command output (API keys, tokens) are masked before being sent back to the chat.
 
+## Signed auto-update (v1.3.0+)
+
+On every start the bridge quietly checks the portal for a newer version. An update is installed only if **all** checks pass:
+
+- the new version is **newer** than the current one (no rollback to older versions);
+- the downloaded file matches its **SHA-256** checksum;
+- the file carries a valid **Ed25519 signature (RFC 8032)** from the Quantum Skynet owner. The public verification key is embedded in the script as `SIGN_PUBKEY`; the private signing key never leaves the owner.
+
+The update is downloaded to `<script>.tmp`, the previous version is kept as `<script>.bak`, only the script file is replaced atomically, and the bridge restarts with the same arguments. Your workspace, `bridge_config.json`, keys and files are never touched. Signature verification uses only the Python standard library.
+
+To turn auto-update off, start the bridge with `--no-update`.
+
 ## Quick start
 
 ### Requirements
@@ -83,6 +95,7 @@ That's it. Open the chat on the portal and your computer is connected.
 | `python skynet_bridge.py --code` | Connect using a one-time pairing code |
 | `python skynet_bridge.py --token <personal-token>` | Connect with a personal token from the **"🖥 My PC bridge"** window on the portal |
 | `python skynet_bridge.py --add-ssh` | Add your own server for file uploads (SSH key, no password) |
+| `python skynet_bridge.py --no-update` | Start without checking for a signed update |
 | `python skynet_bridge.py --reset` | Forget the bridge key (the next run asks for a new code) |
 
 > 🔒 **Never commit `bridge_config.json`.** It contains your personal bridge key. If you keep the bridge in a git repository, add these lines to your `.gitignore`:
