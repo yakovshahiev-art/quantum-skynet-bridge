@@ -21,10 +21,13 @@
 Запуск:  python quantum_bridge.py            (Windows: start_bridge.bat, Linux / macOS: ./start_bridge.sh)
          python quantum_bridge.py --add-ssh  — добавить свой сервер для загрузки файлов (ключ SSH, без пароля)
          python skynet_bridge.py --token qsbr_…  — подключение личным токеном из окна «🖥 Мой PC-мост» (Приказ 220)
+         python skynet_bridge.py --no-update  — не обновляться автоматически при запуске (Приказ 221: по умолчанию — обновляется)
          python quantum_bridge.py --reset    — забыть ключ моста (следующий запуск попросит новый код)
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import ntpath
 import os
@@ -39,7 +42,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 UA = "QuantumBridge/" + VERSION
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, "bridge_config.json")
@@ -408,7 +411,7 @@ class Bridge:
 
     def info(self) -> Dict[str, Any]:
         return {"name": socket.gethostname()[:40], "os": platform.system()[:20], "shell": "cmd" if IS_WIN else "bash",
-                "workspace": self.ws, "v": VERSION, "ssh_targets": sorted((self.cfg.get("ssh_targets") or {}).keys())[:20]}
+                "workspace": self.ws, "v": VERSION, "agent_version": VERSION, "ssh_targets": sorted((self.cfg.get("ssh_targets") or {}).keys())[:20]}
 
     def hello(self, token: str) -> Dict[str, Any]:
         """Приказ 220: личный токен из окна «🖥 Мой PC-мост» (вместо 6-значного кода) — сообщаем ПК, ОС и рабочую папку."""
@@ -442,6 +445,169 @@ class Bridge:
         self.token = ""
         self.cfg.pop("token", None)
         save_cfg(self.cfg)
+
+
+# ==================================================================================================== Приказ 221: автообновление
+# При каждом запуске агент молча (без вопросов) сверяет свою версию с порталом. Новая версия -> скачивание во временный файл
+# <скрипт>.tmp -> проверка SHA-256 -> копия прежнего скрипта <скрипт>.bak -> атомарная замена ТОЛЬКО файла скрипта (os.replace) ->
+# перезапуск с теми же аргументами. Рабочая папка, bridge_config.json, ключи и файлы пользователя не читаются и не меняются никогда.
+# Нет сети / ошибка / неверная сумма -> работа продолжается на текущей версии. Отключить: --no-update или QS_BRIDGE_AUTOUPDATE=0.
+# Приказ 222: новая версия ставится, только если она НОВЕЕ текущей (без отката на старые) и подписана ключом владельца (Ed25519).
+UPDATE_TIMEOUT = 5
+UPDATED_ENV = "QS_BRIDGE_UPDATED"
+
+
+# ---- Приказ 222: подпись владельца. Скрипт принимается, только если подпись Ed25519 (RFC 8032) его байтов сделана закрытым
+# ключом владельца, который хранится только на его ПК (не на сервере). Открытый ключ — ниже; при взломе сервера подменённый
+# скрипт без подписи не установится. Проверка — чистый Python, без сторонних пакетов.
+SIGN_PUBKEY = "c79c9647b1c71393891e9e86b0fb5c20aa1856ff9fc6e358ec2a2d2341ae9e22"
+_EP = 2 ** 255 - 19
+_EQ = 2 ** 252 + 27742317777372353535851937790883648493
+_ED = -121665 * pow(121666, _EP - 2, _EP) % _EP
+_EI = pow(2, (_EP - 1) // 4, _EP)
+
+
+def _ed_x(y: int, sign: int) -> Optional[int]:
+    if y >= _EP:
+        return None
+    x2 = (y * y - 1) * pow(_ED * y * y + 1, _EP - 2, _EP) % _EP
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_EP + 3) // 8, _EP)
+    if (x * x - x2) % _EP:
+        x = x * _EI % _EP
+    if (x * x - x2) % _EP:
+        return None
+    return _EP - x if (x & 1) != sign else x
+
+
+def _ed_add(a: Any, b: Any) -> Any:
+    A = (a[1] - a[0]) * (b[1] - b[0]) % _EP
+    B = (a[1] + a[0]) * (b[1] + b[0]) % _EP
+    C = 2 * a[3] * b[3] * _ED % _EP
+    D = 2 * a[2] * b[2] % _EP
+    E, F, G, H = B - A, D - C, D + C, B + A
+    return (E * F % _EP, G * H % _EP, F * G % _EP, E * H % _EP)
+
+
+def _ed_mul(s: int, pt: Any) -> Any:
+    q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            q = _ed_add(q, pt)
+        pt = _ed_add(pt, pt)
+        s >>= 1
+    return q
+
+
+def _ed_point(b: bytes) -> Any:
+    if len(b) != 32:
+        return None
+    y = int.from_bytes(b, "little")
+    sign, y = y >> 255, y & ((1 << 255) - 1)
+    x = _ed_x(y, sign)
+    return None if x is None else (x, y, 1, x * y % _EP)
+
+
+def ed25519_verify(pub: bytes, msg: bytes, sig: bytes) -> bool:
+    """Проверка подписи Ed25519 (RFC 8032)."""
+    if len(pub) != 32 or len(sig) != 64:
+        return False
+    gy = 4 * pow(5, _EP - 2, _EP) % _EP
+    g = (_ed_x(gy, 0), gy, 1, _ed_x(gy, 0) * gy % _EP)
+    A, R = _ed_point(pub), _ed_point(sig[:32])
+    s = int.from_bytes(sig[32:], "little")
+    if A is None or R is None or s >= _EQ:
+        return False
+    h = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % _EQ
+    left, right = _ed_mul(s, g), _ed_add(R, _ed_mul(h, A))
+    return (left[0] * right[2] - right[0] * left[2]) % _EP == 0 and (left[1] * right[2] - right[1] * left[2]) % _EP == 0
+
+
+def signed_by_owner(data: bytes, sig_b64: str) -> bool:
+    try:
+        sig = base64.b64decode(str(sig_b64 or "").strip(), validate=True)
+    except (ValueError, TypeError):
+        return False
+    return ed25519_verify(bytes.fromhex(SIGN_PUBKEY), data, sig)
+
+
+def _vt(v: str) -> tuple:
+    return tuple(int(x) for x in v.split("."))
+
+
+def _http_get(url: str, timeout: float = UPDATE_TIMEOUT, limit: int = 4 * 1024 * 1024) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("too large")
+    return data
+
+
+def self_update(url: str, args: List[str], script: str = "", fetch: Optional[Callable[[str], bytes]] = None,
+                restart: Optional[Callable[[str, List[str]], Any]] = None) -> str:
+    """-> current | updated | offline | bad_sha | bad_sig | skipped | error. При «updated» вызывается restart(скрипт, аргументы)."""
+    if "--no-update" in args or os.environ.get("QS_BRIDGE_AUTOUPDATE", "1") == "0" or os.environ.get(UPDATED_ENV):
+        return "skipped"                                                  # после перезапуска — без повторной проверки (без петли)
+    script = os.path.abspath(script or __file__)
+    get = fetch or _http_get
+    base = str(url or DEFAULT_URL).rstrip("/")
+    if not re.match(r"^https?://[\w.-]+(:\d+)?$", base):
+        return "skipped"
+    try:
+        meta = json.loads(get(base + "/api/bridge/agent/version").decode("utf-8"))
+    except Exception:  # noqa: BLE001 — нет сети, портал недоступен, не JSON: тихо работаем на текущей версии
+        return "offline"
+    latest, digest = str(meta.get("version") or ""), str(meta.get("sha256") or "").lower()
+    if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){1,3}", latest) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return "error"
+    if _vt(latest) <= _vt(VERSION):
+        return "current"                                                  # та же или более старая — не откатываемся
+    path = str(meta.get("download_url") or "/download/skynet_bridge.py")
+    if not re.fullmatch(r"/download/[\w.-]+\.py", path):
+        return "error"
+    tmp, bak = script + ".tmp", script + ".bak"
+    try:
+        data = get(base + path)
+        with open(tmp, "wb") as f:
+            f.write(data)
+        h = hashlib.sha256()
+        with open(tmp, "rb") as f:
+            h.update(f.read())
+        if h.hexdigest() != digest:
+            os.remove(tmp)
+            return "bad_sha"
+        if not signed_by_owner(data, str(meta.get("sig") or "")) or f'\nVERSION = "{latest}"\n'.encode() not in data:
+            os.remove(tmp)                                                # нет подписи владельца / чужая / не та версия
+            return "bad_sig"
+        with open(script, "rb") as src, open(bak, "wb") as dst:          # копия прежней версии
+            dst.write(src.read())
+        os.replace(tmp, script)                                           # меняется только сам файл скрипта
+    except Exception:  # noqa: BLE001 — диск / сеть: остаёмся на текущей версии
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return "error"
+    print(f"⬆ Quantum Bridge обновлён: {VERSION} -> {latest} (копия прежней версии: {os.path.basename(bak)})", flush=True)
+    (restart or _restart)(script, list(args))
+    return "updated"
+
+
+def _restart(script: str, args: List[str]) -> None:
+    """Перезапуск новой версии с теми же аргументами (токен, --url и пр.); рабочая папка и ключ — в bridge_config.json, как были."""
+    os.environ[UPDATED_ENV] = "1"
+    argv = [sys.executable, script] + list(args)
+    sys.stdout.flush()
+    if IS_WIN:                                       # execv в Windows отрывает процесс от консоли — запускаем новую версию и ждём
+        try:
+            rc = subprocess.call(argv)
+        except KeyboardInterrupt:
+            rc = 0
+        sys.exit(rc)
+    os.execv(sys.executable, argv)
 
 
 def _ask(prompt: str, default: str = "") -> str:
@@ -482,6 +648,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         add_ssh(cfg)
         return 0
     url = (a[a.index("--url") + 1] if "--url" in a and a.index("--url") + 1 < len(a) else "") or cfg.get("url") or DEFAULT_URL
+    self_update(url, a)                                               # Приказ 221: молча, без вопросов; нет сети — дальше
     print("=" * 64 + f"\n  Quantum Bridge {VERSION} — мост чата Quantum Skynet и этого компьютера\n" + "=" * 64)
     ws = str(cfg.get("workspace") or "")
     if not ws:
